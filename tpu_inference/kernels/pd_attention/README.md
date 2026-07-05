@@ -103,23 +103,48 @@ Extra cost: one 128-token tile write per seq (32 KB, ~40–60 µs total) instead
 ## Results
 
 `kernel_bench/pd_decode_vs_rpa.py`, TPU7x, `hq=10 hkv=1 d=128 q_len=4 b=384 fp8`,
-donated amortized timing, "useful k+v+q+out bytes / latency" metric (RPA physically
-moves ~2× due to its padding). `ctx=10240`:
+donated amortized timing. Each cell is **`lat(ms)  GB/s  %MBU`**, where GB/s = "useful
+k+v+q+out bytes / latency" (same numerator for all — RPA physically moves ~2× due to its
+padding) and MBU is vs the measured single-core read ceiling **1780 GB/s**. Full grid,
+scattered KV:
 
 ```
- page   RPA v3     count-done(attn)   FUSED(upd+attn)   cd/RPA  fu/RPA
-  256   1.089 ms   0.816 ms           0.865 ms          1.33×   1.26×
-  512   1.049 ms   0.662 ms           0.722 ms          1.59×   1.45×
- 1024   1.036 ms   0.603 ms           0.650 ms          1.72×   1.59×
- 2048   1.044 ms   0.574 ms           0.624 ms          1.82×   1.67×
+=== ctx=2048  ===  emit_pipeline(contiguous): 0.321ms  609 GB/s  34% MBU
+ page |        RPA v3      |   count-done(attn) |   FUSED(upd+attn) | cd/RPA fu/RPA
+  256 | 0.454  430  24%    | 0.299  652  37%    | 0.350  558  31%   |  1.52x  1.30x
+  512 | 0.451  432  24%    | 0.284  687  39%    | 0.336  580  33%   |  1.59x  1.34x
+ 1024 | 0.447  437  25%    | 0.278  702  39%    | 0.336  582  33%   |  1.61x  1.33x
+ 2048 | 0.446  438  25%    | 0.272  718  40%    | 0.328  595  33%   |  1.64x  1.36x
+
+=== ctx=4096  ===  emit_pipeline(contiguous): 0.414ms  923 GB/s  52% MBU
+  256 | 0.597  641  36%    | 0.427  897  50%    | 0.475  806  45%   |  1.40x  1.26x
+  512 | 0.592  647  36%    | 0.392  975  55%    | 0.445  861  48%   |  1.51x  1.33x
+ 1024 | 0.595  643  36%    | 0.381 1006  57%    | 0.430  891  50%   |  1.56x  1.39x
+ 2048 | 0.594  645  36%    | 0.371 1032  58%    | 0.423  904  51%   |  1.60x  1.40x
+
+=== ctx=8192  ===  emit_pipeline(contiguous): 0.590ms 1285 GB/s  72% MBU
+  256 | 0.910  833  47%    | 0.649 1168  66%    | 0.712 1065  60%   |  1.40x  1.28x
+  512 | 0.883  858  48%    | 0.592 1281  72%    | 0.641 1182  66%   |  1.49x  1.38x
+ 1024 | 0.884  857  48%    | 0.568 1334  75%    | 0.623 1217  68%   |  1.56x  1.42x
+ 2048 | 0.897  844  47%    | 0.550 1378  77%    | 0.603 1257  71%   |  1.63x  1.49x
+
+=== ctx=10240 ===  emit_pipeline(contiguous): 0.606ms 1561 GB/s  88% MBU
+  256 | 1.089  868  49%    | 0.816 1158  65%    | 0.865 1092  61%   |  1.33x  1.26x
+  512 | 1.049  901  51%    | 0.662 1428  80%    | 0.722 1310  74%   |  1.59x  1.45x
+ 1024 | 1.036  912  51%    | 0.603 1568  88%    | 0.650 1453  82%   |  1.72x  1.59x
+ 2048 | 1.044  905  51%    | 0.574 1646  92%    | 0.624 1514  85%   |  1.82x  1.67x
 ```
 
 * `count-done` = attention only; `FUSED` = attention **+ in-place KV write** (the fair,
-  RPA-equivalent end-to-end number).
+  RPA-equivalent end-to-end number); `emit_pipeline` = the contiguous-KV variant (one
+  number per ctx, page-independent).
 * **The lever is `page_size`, not contiguity.** Bigger page → fewer per-page gather DMAs
-  → DMA/compute overlap returns → faster, on fully scattered KV. RPA is byte-volume bound
-  on its 2× cache and stays ~flat (~50% MBU).
-* The fused update adds a constant ~40–60 µs (≈7%) regardless of page size.
+  → DMA/compute overlap returns → higher MBU on fully scattered KV (up to **92%** at
+  ctx=10240, page=2048). RPA is byte-volume bound on its 2× padded cache and stays
+  ~flat at ~50% MBU.
+* The fused in-place update adds a constant ~40–60 µs (≈7%, ~7 %MBU) on top of attention,
+  regardless of page size.
+* End-to-end (KV write + attention) peaks at **1.67× RPA v3** (ctx=10240, page=2048).
 
 Correctness: bit-exact vs a same-jax-quant reference (attention `mean_rel = 0.0`,
 bit-exact cache update), including ragged `kv_lens`.
