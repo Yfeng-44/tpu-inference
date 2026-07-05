@@ -763,3 +763,190 @@ def decode_attention_overlap(
         out_shape=jax.ShapeDtypeStruct((num_seqs, M, d), jnp.bfloat16),
     )(kv_lens, page_indices, q_r, qs_r, kv_cache, kv_scale_cache)
     return out.reshape(total_q, hq, d)
+
+
+# ---------------------------------------------------------------------------
+# FUSED update + attention, WHOLE-PAGE write-back (in a single pallas kernel).
+#
+# The tight [., 2d] layout tiles the token dim, so writing q_len new tokens at an
+# arbitrary mid-page offset is illegal in Mosaic. Trick: raise the granularity
+# from "a few tokens" to "one PAGE" -- a page-aligned store/DMA is tile-legal.
+# Since attention already fetches the page into VMEM, we (1) per-token quantize
+# the new k/v, (2) patch them into the fetched tail page via compute-select
+# (produces a full-page value; the store is at a page-aligned offset), (3) run
+# attention over the patched buffer, (4) DMA the whole patched page back to the
+# paged cache in place (page-aligned, aliased). Extra cost is one 64KB page
+# write per seq (~tens of us total), not the whole-cache copy XLA scatter does.
+# ---------------------------------------------------------------------------
+def _decode_kernel_fused(
+    kv_lens_ref, page_indices_ref,
+    q_all, qs_all, kn_all, vn_all, kv_hbm, sc_hbm,
+    o_all, kv_out, sc_out,
+    kv_buf, sc_buf, kv_sems, sc_sems, wr_sems, ws_sems,
+    *,
+    num_seqs: int, pages_per_seq: int, page_size: int, nbuf: int,
+    q_len: int, hq: int, d: int, sm_scale: float, kv_dtype,
+):
+    cpg = pages_per_seq
+    ctok = cpg * page_size
+    M = q_len * hq
+    depth = nbuf - 1
+    fp8_max = float(jnp.finfo(kv_dtype).max)
+
+    def fetch(c, slot):
+        base = c * pages_per_seq
+        for i in range(cpg):
+            pg = page_indices_ref[base + i]
+            pltpu.make_async_copy(kv_hbm.at[pg], kv_buf.at[slot, pl.ds(i * page_size, page_size)], kv_sems.at[slot]).start()
+            pltpu.make_async_copy(sc_hbm.at[pg], sc_buf.at[slot, :, pl.ds(i * page_size, page_size)], sc_sems.at[slot]).start()
+
+    def wait_fetch(slot):
+        a = kv_buf.at[slot]; pltpu.make_async_copy(a, a, kv_sems.at[slot]).wait()
+        b = sc_buf.at[slot]; pltpu.make_async_copy(b, b, sc_sems.at[slot]).wait()
+
+    TILE = 128                                   # tile-aligned unit (KV sublane 32 | scale lane 128)
+
+    def wait_persist(slot):
+        # persist wrote exactly one 32-token tile; wait on a one-tile descriptor
+        a = kv_out.at[0, pl.ds(0, TILE)]
+        pltpu.make_async_copy(a, a, wr_sems.at[slot]).wait()
+        b = sc_out.at[0, :, pl.ds(0, TILE)]
+        pltpu.make_async_copy(b, b, ws_sems.at[slot]).wait()
+
+    def compute(c, slot):
+        kv_len = kv_lens_ref[c]
+        tail = kv_len - q_len
+        plocal = tail // page_size
+        tbase = pl.multiple_of((tail // TILE) * TILE, TILE)     # 32-aligned pos in the seq buffer
+        otile = tail - tbase                                    # new-token offset within the tile
+        wpo = pl.multiple_of(tbase - plocal * page_size, TILE)  # within-page offset for the HBM write
+
+        # per-token quantize new k/v
+        kn = kn_all[c].astype(jnp.float32)
+        vn = vn_all[c].astype(jnp.float32)
+        kns = jnp.max(jnp.abs(kn), axis=1, keepdims=True) / fp8_max
+        vns = jnp.max(jnp.abs(vn), axis=1, keepdims=True) / fp8_max
+        kns = jnp.where(kns == 0, 1.0, kns)
+        vns = jnp.where(vns == 0, 1.0, vns)
+        knf = (kn / kns).astype(kv_dtype)
+        vnf = (vn / vns).astype(kv_dtype)
+        packed = jnp.concatenate([knf, vnf], axis=1)            # [q_len, 2d]
+
+        # patch the containing 32-token tile (compute-select + tile-aligned store)
+        old_pg = kv_buf[slot, pl.ds(tbase, TILE)]               # [TILE, 2d]
+        rows = jax.lax.broadcasted_iota(jnp.int32, (TILE, 1), 0)
+        patched = old_pg
+        for t in range(q_len):
+            patched = jnp.where(rows == (otile + t), packed[t].reshape(1, 2 * d), patched)
+        kv_buf[slot, pl.ds(tbase, TILE)] = patched
+
+        old_scp = sc_buf[slot, :, pl.ds(tbase, TILE)]           # [2, TILE]
+        scols = jax.lax.broadcasted_iota(jnp.int32, (1, TILE), 1)
+        patched_sc = old_scp
+        for t in range(q_len):
+            newcol = jnp.concatenate([kns[t].reshape(1, 1), vns[t].reshape(1, 1)], axis=0)  # [2,1]
+            patched_sc = jnp.where(scols == (otile + t), newcol, patched_sc)
+        sc_buf[slot, :, pl.ds(tbase, TILE)] = patched_sc
+
+        # attention over the patched buffer (single softmax, general causal)
+        buf = kv_buf[slot]
+        k = buf[:, :d]; v = buf[:, d:]
+        sc = sc_buf[slot]
+        ks = sc[0].reshape(1, ctok) * (sm_scale * LOG2E)
+        vs = sc[1].reshape(1, ctok)
+        q_c = q_all[c]; qs = qs_all[c]
+        q_fp8 = (q_c.astype(jnp.float32) / qs).astype(kv_dtype)
+        s = jax.lax.dot_general(q_fp8, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32) * qs * ks
+        q_pos = tail + (jax.lax.broadcasted_iota(jnp.int32, (M, 1), 0) // hq)
+        k_pos = jax.lax.broadcasted_iota(jnp.int32, (1, ctok), 1)
+        s = jnp.where(k_pos > q_pos, DEFAULT_MASK_VALUE, s)
+        m = jnp.max(s, axis=1, keepdims=True)
+        p = jnp.exp2(s - m)
+        l = jnp.sum(p, axis=1, keepdims=True)
+        pv = jax.lax.dot_general((p * vs).astype(jnp.bfloat16), v, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        o_all[c] = (pv / l).astype(o_all.dtype)
+
+        # persist: DMA just the patched 32-tile back to the cache (tile-aligned, in-place)
+        phys = page_indices_ref[c * pages_per_seq + plocal]
+        pltpu.make_async_copy(kv_buf.at[slot, pl.ds(tbase, TILE)], kv_out.at[phys, pl.ds(wpo, TILE)], wr_sems.at[slot]).start()
+        pltpu.make_async_copy(sc_buf.at[slot, :, pl.ds(tbase, TILE)], sc_out.at[phys, :, pl.ds(wpo, TILE)], ws_sems.at[slot]).start()
+
+    for j in range(depth):
+        if j < num_seqs:
+            fetch(j, j % nbuf)
+
+    def body(c, _):
+        slot = c % nbuf
+
+        @pl.when(c >= nbuf)
+        def _():
+            wait_persist(slot)
+        nxt = c + depth
+
+        @pl.when(nxt < num_seqs)
+        def _():
+            fetch(nxt, nxt % nbuf)
+        wait_fetch(slot)
+        compute(c, slot)
+        return ()
+
+    jax.lax.fori_loop(0, num_seqs, body, ())
+
+    for s in range(nbuf):
+        @pl.when(s < num_seqs)
+        def _(s=s):
+            wait_persist(s)
+
+
+@functools.partial(jax.jit, static_argnames=("sm_scale", "q_len", "num_seqs",
+                                             "pages_per_seq", "nbuf"),
+                   donate_argnames=("kv_cache", "kv_scale_cache"))
+def decode_attention_fused(
+    q, q_scale, k_new, v_new, kv_cache, kv_scale_cache, kv_lens, page_indices,
+    *, sm_scale, q_len, num_seqs, pages_per_seq, nbuf: int = 4,
+):
+    """Fused KV-update + decode attention, whole-page write-back (single kernel).
+    Returns (out [num_seqs*q_len, hq, d], kv_cache, kv_scale_cache)."""
+    total_q, hq, d = q.shape
+    kv_dtype = kv_cache.dtype
+    page_size = kv_cache.shape[1]
+    M = q_len * hq
+    ctok = pages_per_seq * page_size
+    q_r = q.reshape(num_seqs, M, d)
+    qs_r = q_scale.reshape(num_seqs, M, 1).astype(jnp.float32)
+    kn_r = k_new.reshape(num_seqs, q_len, d)
+    vn_r = v_new.reshape(num_seqs, q_len, d)
+    whole3 = lambda *_: (0, 0, 0)
+
+    out = pl.pallas_call(
+        functools.partial(_decode_kernel_fused, num_seqs=num_seqs,
+                          pages_per_seq=pages_per_seq, page_size=page_size,
+                          nbuf=nbuf, q_len=q_len, hq=hq, d=d, sm_scale=sm_scale,
+                          kv_dtype=kv_dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[pl.BlockSpec((num_seqs, M, d), whole3),
+                      pl.BlockSpec((num_seqs, M, 1), whole3),
+                      pl.BlockSpec((num_seqs, q_len, d), whole3),
+                      pl.BlockSpec((num_seqs, q_len, d), whole3),
+                      pl.BlockSpec(memory_space=pl.ANY),
+                      pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=[pl.BlockSpec((num_seqs, M, d), whole3),
+                       pl.BlockSpec(memory_space=pl.ANY),
+                       pl.BlockSpec(memory_space=pl.ANY)],
+            grid=(1,),
+            scratch_shapes=[
+                pltpu.VMEM((nbuf, ctok, 2 * d), kv_dtype),
+                pltpu.VMEM((nbuf, 2, ctok), jnp.float32),
+                pltpu.SemaphoreType.DMA((nbuf,)),
+                pltpu.SemaphoreType.DMA((nbuf,)),
+                pltpu.SemaphoreType.DMA((nbuf,)),
+                pltpu.SemaphoreType.DMA((nbuf,)),
+            ]),
+        out_shape=[jax.ShapeDtypeStruct((num_seqs, M, d), jnp.bfloat16),
+                   jax.ShapeDtypeStruct(kv_cache.shape, kv_dtype),
+                   jax.ShapeDtypeStruct(kv_scale_cache.shape, jnp.float32)],
+        input_output_aliases={6: 1, 7: 2},
+    )(kv_lens, page_indices, q_r, qs_r, kn_r, vn_r, kv_cache, kv_scale_cache)
+    o, kvc, scc = out
+    return o.reshape(total_q, hq, d), kvc, scc

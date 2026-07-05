@@ -133,6 +133,37 @@ def bench_emit_pipeline(ctx, nbuf=6):
         ctok=ctx, nbuf=nbuf))
 
 
+def bench_fused(ctx, page, nbuf=6):
+    """pd FUSED: in-place KV update (whole-tile write-back) + decode attention,
+    single kernel. This is the RPA-equivalent end-to-end (update + attend)."""
+    rng = np.random.default_rng(3)
+    pps = ctx // page
+    tp = B * pps
+    r = lambda s, dt, sc=1.0: jnp.asarray(rng.standard_normal(s).astype(np.float32) * sc).astype(dt)  # noqa: E731
+    kvc = r((tp, page, 2 * D), FP8)
+    scc = jnp.abs(r((tp, 2, page), jnp.float32)) + 0.1
+    q = r((B * QLEN, HQ, D), jnp.bfloat16)
+    qs = jnp.abs(r((B * QLEN, HQ), jnp.float32)) + 0.1
+    kl = jnp.full((B,), ctx, jnp.int32)
+    pi = jax.random.permutation(jax.random.PRNGKey(9), jnp.arange(tp, dtype=jnp.int32))
+    knL = [r((B * QLEN, 1, D), jnp.bfloat16) for _ in range(REPS + WARM)]
+    vnL = [r((B * QLEN, 1, D), jnp.bfloat16) for _ in range(REPS + WARM)]
+    jax.block_until_ready((kvc, scc, q, qs, pi, knL[0]))
+
+    def call(i, c1, c2):
+        return pdk.decode_attention_fused(q, qs, jnp.array(knL[i]), jnp.array(vnL[i]), c1, c2, kl, pi,
+                                          sm_scale=sm, q_len=QLEN, num_seqs=B, pages_per_seq=pps, nbuf=nbuf)
+    c1 = jnp.array(kvc); c2 = jnp.array(scc)
+    for i in range(WARM):
+        o, c1, c2 = call(i, c1, c2)
+    jax.block_until_ready((o, c1, c2))
+    t0 = time.perf_counter()
+    for i in range(REPS):
+        o, c1, c2 = call(WARM + i, c1, c2)
+    jax.block_until_ready(o)
+    return (time.perf_counter() - t0) / REPS
+
+
 def main():
     print(f"device {jax.devices()[0].device_kind}  DECODE  "
           f"hq={HQ} hkv={HKV} d={D} q_len={QLEN} b={B} fp8")
@@ -159,6 +190,14 @@ def main():
             cs = f"{lc_ms:6.3f} {gbs(lc_ms):5.0f} {mbu(lc_ms):3.0f}%"
             sp = f"{lr_ms / lc_ms:.2f}x" if lr_ms else "-"
             print(f"{page:>6} | {rs:>21} | {cs:>25} | {sp:>7}")
+        # FUSED end-to-end (in-place update + attention) vs RPA, at page=2048
+        lf = bench_fused(ctx, 2048) * 1e3
+        lr = bench_rpa(ctx, 2048)
+        lr_ms = lr * 1e3 if lr else None
+        fs = f"{lf:6.3f} {gbs(lf):5.0f} {mbu(lf):3.0f}%"
+        spf = f"{lr_ms / lf:.2f}x" if lr_ms else "-"
+        print(f"{'FUSED':>6} | {rs if False else (f'{lr_ms:6.3f}' if lr_ms else 'ERR'):>21} | "
+              f"{fs:>25} | {spf:>7}  (in-place update + attn, page=2048)")
         print()
 
 
