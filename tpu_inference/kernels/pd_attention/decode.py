@@ -807,19 +807,18 @@ def _decode_kernel_fused(
     TILE = 128                                   # tile-aligned unit (KV sublane 32 | scale lane 128)
 
     def wait_persist(slot):
-        # persist wrote exactly one 32-token tile; wait on a one-tile descriptor
+        # compute persists TWO tiles (first- and last-new-token tiles; identical
+        # when they don't straddle a tile boundary) -> drain two per sem
         a = kv_out.at[0, pl.ds(0, TILE)]
         pltpu.make_async_copy(a, a, wr_sems.at[slot]).wait()
+        pltpu.make_async_copy(a, a, wr_sems.at[slot]).wait()
         b = sc_out.at[0, :, pl.ds(0, TILE)]
+        pltpu.make_async_copy(b, b, ws_sems.at[slot]).wait()
         pltpu.make_async_copy(b, b, ws_sems.at[slot]).wait()
 
     def compute(c, slot):
         kv_len = kv_lens_ref[c]
         tail = kv_len - q_len
-        plocal = tail // page_size
-        tbase = pl.multiple_of((tail // TILE) * TILE, TILE)     # 32-aligned pos in the seq buffer
-        otile = tail - tbase                                    # new-token offset within the tile
-        wpo = pl.multiple_of(tbase - plocal * page_size, TILE)  # within-page offset for the HBM write
 
         # per-token quantize new k/v
         kn = kn_all[c].astype(jnp.float32)
@@ -832,23 +831,39 @@ def _decode_kernel_fused(
         vnf = (vn / vns).astype(kv_dtype)
         packed = jnp.concatenate([knf, vnf], axis=1)            # [q_len, 2d]
 
-        # patch the containing 32-token tile (compute-select + tile-aligned store)
-        old_pg = kv_buf[slot, pl.ds(tbase, TILE)]               # [TILE, 2d]
-        rows = jax.lax.broadcasted_iota(jnp.int32, (TILE, 1), 0)
-        patched = old_pg
-        for t in range(q_len):
-            patched = jnp.where(rows == (otile + t), packed[t].reshape(1, 2 * d), patched)
-        kv_buf[slot, pl.ds(tbase, TILE)] = patched
+        # ARBITRARY kv_len: the q_len new tokens (positions [tail, tail+q_len)) may
+        # straddle a 128-tile (and hence a page) boundary. Patch/persist BOTH the
+        # first-token tile and the last-token tile; each `where` places only the
+        # new tokens whose seq-position falls inside that tile (no-op otherwise),
+        # so when the two tiles coincide the second pass is idempotent.
+        def patch_tile(tbase):
+            tbase = pl.multiple_of(tbase, TILE)
+            rows = jax.lax.broadcasted_iota(jnp.int32, (TILE, 1), 0)
+            patched = kv_buf[slot, pl.ds(tbase, TILE)]
+            for t in range(q_len):
+                patched = jnp.where(rows == (tail + t - tbase), packed[t].reshape(1, 2 * d), patched)
+            kv_buf[slot, pl.ds(tbase, TILE)] = patched
+            scols = jax.lax.broadcasted_iota(jnp.int32, (1, TILE), 1)
+            patched_sc = sc_buf[slot, :, pl.ds(tbase, TILE)]
+            for t in range(q_len):
+                newcol = jnp.concatenate([kns[t].reshape(1, 1), vns[t].reshape(1, 1)], axis=0)
+                patched_sc = jnp.where(scols == (tail + t - tbase), newcol, patched_sc)
+            sc_buf[slot, :, pl.ds(tbase, TILE)] = patched_sc
 
-        old_scp = sc_buf[slot, :, pl.ds(tbase, TILE)]           # [2, TILE]
-        scols = jax.lax.broadcasted_iota(jnp.int32, (1, TILE), 1)
-        patched_sc = old_scp
-        for t in range(q_len):
-            newcol = jnp.concatenate([kns[t].reshape(1, 1), vns[t].reshape(1, 1)], axis=0)  # [2,1]
-            patched_sc = jnp.where(scols == (otile + t), newcol, patched_sc)
-        sc_buf[slot, :, pl.ds(tbase, TILE)] = patched_sc
+        def persist_tile(tbase):
+            tbase = pl.multiple_of(tbase, TILE)
+            pageX = tbase // page_size
+            wpo = pl.multiple_of(tbase - pageX * page_size, TILE)
+            phys = page_indices_ref[c * pages_per_seq + pageX]
+            pltpu.make_async_copy(kv_buf.at[slot, pl.ds(tbase, TILE)], kv_out.at[phys, pl.ds(wpo, TILE)], wr_sems.at[slot]).start()
+            pltpu.make_async_copy(sc_buf.at[slot, :, pl.ds(tbase, TILE)], sc_out.at[phys, :, pl.ds(wpo, TILE)], ws_sems.at[slot]).start()
 
-        # attention over the patched buffer (single softmax, general causal)
+        tbaseA = (tail // TILE) * TILE
+        tbaseB = ((tail + q_len - 1) // TILE) * TILE
+        patch_tile(tbaseA)
+        patch_tile(tbaseB)                                       # idempotent if == A
+
+        # attention over the fully-patched buffer (single softmax, general causal)
         buf = kv_buf[slot]
         k = buf[:, :d]; v = buf[:, d:]
         sc = sc_buf[slot]
@@ -866,10 +881,10 @@ def _decode_kernel_fused(
         pv = jax.lax.dot_general((p * vs).astype(jnp.bfloat16), v, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
         o_all[c] = (pv / l).astype(o_all.dtype)
 
-        # persist: DMA just the patched 32-tile back to the cache (tile-aligned, in-place)
-        phys = page_indices_ref[c * pages_per_seq + plocal]
-        pltpu.make_async_copy(kv_buf.at[slot, pl.ds(tbase, TILE)], kv_out.at[phys, pl.ds(wpo, TILE)], wr_sems.at[slot]).start()
-        pltpu.make_async_copy(sc_buf.at[slot, :, pl.ds(tbase, TILE)], sc_out.at[phys, :, pl.ds(wpo, TILE)], ws_sems.at[slot]).start()
+        # persist both patched tiles back to the cache (tile-aligned, in-place);
+        # done AFTER attention so the DMA source is the settled patched buffer.
+        persist_tile(tbaseA)
+        persist_tile(tbaseB)                                     # idempotent if == A
 
     for j in range(depth):
         if j < num_seqs:

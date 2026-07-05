@@ -14,7 +14,7 @@ Specialized for (per single TensorCore, e.g. TP8-split Llama):
 | `hq` (query heads) | 10 |
 | `hkv` (kv heads) | **1** |
 | `head_dim` (`d`) | 128 |
-| `q_len` (MTP) | **4** (static, assumed 4-aligned kv_lens) |
+| `q_len` (MTP) | **4** (static; arbitrary `kv_lens` supported) |
 | KV dtype | `float8_e4m3fn` (per-token scales) |
 | Q / out dtype | `bfloat16` |
 
@@ -97,8 +97,15 @@ lane-128). Since attention already fetched the tile into VMEM:
    so attention sees the new tokens this step;
 4. DMA the whole tile back to the paged cache **in place** (`input_output_aliases`).
 
-Extra cost: one 128-token tile write per seq (32 KB, ~40–60 µs total) instead of the
-4 real tokens — a 32× waste on a tiny base, negligible vs the ~0.6 ms attention.
+**Arbitrary `kv_lens`:** the q_len new tokens can straddle a 128-tile (and hence a page)
+boundary. The kernel always patches/persists **two** tiles — the first-token tile and the
+last-token tile — each `where` placing only the tokens that fall inside it (idempotent
+when the two tiles coincide, i.e. no straddle). This covers both the tile- and
+page-straddle edge cases with no branching.
+
+Extra cost: two 128-token tile writes per seq (~90 µs total) instead of the 4 real tokens
+— still negligible vs the ~0.6 ms attention. (If `kv_lens` are guaranteed `q_len`-aligned,
+the second tile always coincides and could be dropped to halve the update to ~45 µs.)
 
 ## Results
 
@@ -109,31 +116,33 @@ padding) and MBU is vs the measured single-core read ceiling **1780 GB/s**. Full
 scattered KV:
 
 ```
-=== ctx=2048  ===  emit_pipeline(contiguous): 0.321ms  609 GB/s  34% MBU
+=== ctx=2048  ===  emit_pipeline(contiguous): 0.323ms  604 GB/s  34% MBU
  page |        RPA v3      |   count-done(attn) |   FUSED(upd+attn) | cd/RPA fu/RPA
-  256 | 0.454  430  24%    | 0.299  652  37%    | 0.350  558  31%   |  1.52x  1.30x
-  512 | 0.451  432  24%    | 0.284  687  39%    | 0.336  580  33%   |  1.59x  1.34x
- 1024 | 0.447  437  25%    | 0.278  702  39%    | 0.336  582  33%   |  1.61x  1.33x
- 2048 | 0.446  438  25%    | 0.272  718  40%    | 0.328  595  33%   |  1.64x  1.36x
+  256 | 0.451  432  24%    | 0.305  641  36%    | 0.411  475  27%   |  1.48x  1.10x
+  512 | 0.455  429  24%    | 0.284  688  39%    | 0.396  493  28%   |  1.60x  1.15x
+ 1024 | 0.448  436  24%    | 0.277  704  40%    | 0.395  495  28%   |  1.62x  1.13x
+ 2048 | 0.449  435  24%    | 0.272  719  40%    | 0.383  510  29%   |  1.65x  1.17x
 
-=== ctx=4096  ===  emit_pipeline(contiguous): 0.414ms  923 GB/s  52% MBU
-  256 | 0.597  641  36%    | 0.427  897  50%    | 0.475  806  45%   |  1.40x  1.26x
-  512 | 0.592  647  36%    | 0.392  975  55%    | 0.445  861  48%   |  1.51x  1.33x
- 1024 | 0.595  643  36%    | 0.381 1006  57%    | 0.430  891  50%   |  1.56x  1.39x
- 2048 | 0.594  645  36%    | 0.371 1032  58%    | 0.423  904  51%   |  1.60x  1.40x
+=== ctx=4096  ===  emit_pipeline(contiguous): 0.416ms  921 GB/s  52% MBU
+  256 | 0.592  646  36%    | 0.427  896  50%    | 0.527  726  41%   |  1.39x  1.12x
+  512 | 0.587  652  37%    | 0.392  975  55%    | 0.496  772  43%   |  1.50x  1.18x
+ 1024 | 0.596  642  36%    | 0.381 1003  56%    | 0.483  792  44%   |  1.56x  1.23x
+ 2048 | 0.595  643  36%    | 0.373 1026  58%    | 0.471  813  46%   |  1.59x  1.26x
 
-=== ctx=8192  ===  emit_pipeline(contiguous): 0.590ms 1285 GB/s  72% MBU
-  256 | 0.910  833  47%    | 0.649 1168  66%    | 0.712 1065  60%   |  1.40x  1.28x
-  512 | 0.883  858  48%    | 0.592 1281  72%    | 0.641 1182  66%   |  1.49x  1.38x
- 1024 | 0.884  857  48%    | 0.568 1334  75%    | 0.623 1217  68%   |  1.56x  1.42x
- 2048 | 0.897  844  47%    | 0.550 1378  77%    | 0.603 1257  71%   |  1.63x  1.49x
+=== ctx=8192  ===  emit_pipeline(contiguous): 0.593ms 1277 GB/s  72% MBU
+  256 | 0.908  835  47%    | 0.650 1165  65%    | 0.771  983  55%   |  1.40x  1.18x
+  512 | 0.888  853  48%    | 0.592 1280  72%    | 0.699 1084  61%   |  1.50x  1.27x
+ 1024 | 0.882  859  48%    | 0.568 1333  75%    | 0.674 1124  63%   |  1.55x  1.31x
+ 2048 | 0.902  840  47%    | 0.550 1377  77%    | 0.652 1162  65%   |  1.64x  1.38x
 
-=== ctx=10240 ===  emit_pipeline(contiguous): 0.606ms 1561 GB/s  88% MBU
-  256 | 1.089  868  49%    | 0.816 1158  65%    | 0.865 1092  61%   |  1.33x  1.26x
-  512 | 1.049  901  51%    | 0.662 1428  80%    | 0.722 1310  74%   |  1.59x  1.45x
- 1024 | 1.036  912  51%    | 0.603 1568  88%    | 0.650 1453  82%   |  1.72x  1.59x
- 2048 | 1.044  905  51%    | 0.574 1646  92%    | 0.624 1514  85%   |  1.82x  1.67x
+=== ctx=10240 ===  emit_pipeline(contiguous): 0.603ms 1568 GB/s  88% MBU
+  256 | 1.084  872  49%    | 0.818 1155  65%    | 0.929 1017  57%   |  1.32x  1.17x
+  512 | 1.049  901  51%    | 0.664 1423  80%    | 0.778 1214  68%   |  1.58x  1.35x
+ 1024 | 1.036  913  51%    | 0.603 1567  88%    | 0.695 1359  76%   |  1.72x  1.49x
+ 2048 | 1.041  908  51%    | 0.573 1649  93%    | 0.671 1409  79%   |  1.82x  1.55x
 ```
+(FUSED = arbitrary-`kv_lens` two-tile update; the timing harness also copies the fresh
+new-token inputs each iter, so these end-to-end numbers are conservative.)
 
 * `count-done` = attention only; `FUSED` = attention **+ in-place KV write** (the fair,
   RPA-equivalent end-to-end number); `emit_pipeline` = the contiguous-KV variant (one
@@ -142,17 +151,17 @@ scattered KV:
   → DMA/compute overlap returns → higher MBU on fully scattered KV (up to **92%** at
   ctx=10240, page=2048). RPA is byte-volume bound on its 2× padded cache and stays
   ~flat at ~50% MBU.
-* The fused in-place update adds a constant ~40–60 µs (≈7%, ~7 %MBU) on top of attention,
-  regardless of page size.
-* End-to-end (KV write + attention) peaks at **1.67× RPA v3** (ctx=10240, page=2048).
+* The fused in-place update (two 128-tiles, arbitrary `kv_lens`) adds a constant ~90 µs on
+  top of attention, regardless of page size (~45 µs if `kv_lens` are `q_len`-aligned).
+* End-to-end (KV write + attention) peaks at **1.55× RPA v3** (ctx=10240, page=2048).
 
 Correctness: bit-exact vs a same-jax-quant reference (attention `mean_rel = 0.0`,
 bit-exact cache update), including ragged `kv_lens`.
 
 ## Notes / assumptions
 
-* `q_len` is static; `kv_lens` are assumed `q_len`-aligned (so the new tokens fall in a
-  single 128-tile). General ragged offsets would need a 2-tile write on the boundary.
+* `q_len` is static. **Arbitrary `kv_lens` are supported** — the update always writes the
+  two tiles spanned by the new tokens (see above); no alignment assumption.
 * `hkv=1` is baked in (`2d = k||v`). Generalizing needs per-head handling.
 * The KV write path (quantize + place into the tight/scale caches) must produce this
   layout; `decode_attention_fused` does the quantization internally from bf16 `k_new`/`v_new`.
