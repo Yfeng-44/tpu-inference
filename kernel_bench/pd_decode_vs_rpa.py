@@ -176,28 +176,24 @@ def main():
         lep = bench_emit_pipeline(ctx) * 1e3
         print(f"=== ctx={ctx} ===   emit_pipeline(contiguous): "
               f"{lep:.3f}ms {gbs(lep):.0f}GB/s {mbu(lep):.0f}%MBU")
-        print(f"{'page':>6} | {'RPA v3 (gather)':>21} | "
-              f"{'pd count-done (scatter)':>25} | {'cd/RPA':>7}")
+        # page sweep: RPA vs count-done (attn only) vs FUSED (update+attn),
+        # both pd variants on SCATTERED KV. Bigger page -> fewer gather DMAs ->
+        # overlap returns; the fused update stays ~constant (128-tile write-back).
+        print(f"{'page':>6} | {'RPA v3':>16} | {'pd count-done':>16} | "
+              f"{'pd FUSED (upd+attn)':>19} | {'cd/RPA':>7} {'fu/RPA':>7}")
         for page in (256, 512, 1024, 2048):
             if ctx % page:
                 continue
             lr = bench_rpa(ctx, page)
-            lc = bench_count_done(ctx, page)
+            lc = bench_count_done(ctx, page) * 1e3
+            lf = bench_fused(ctx, page) * 1e3
             lr_ms = lr * 1e3 if lr else None
-            lc_ms = lc * 1e3
-            rs = (f"{lr_ms:6.3f} {gbs(lr_ms):5.0f} {mbu(lr_ms):3.0f}%"
-                  if lr_ms else "ERR")
-            cs = f"{lc_ms:6.3f} {gbs(lc_ms):5.0f} {mbu(lc_ms):3.0f}%"
-            sp = f"{lr_ms / lc_ms:.2f}x" if lr_ms else "-"
-            print(f"{page:>6} | {rs:>21} | {cs:>25} | {sp:>7}")
-        # FUSED end-to-end (in-place update + attention) vs RPA, at page=2048
-        lf = bench_fused(ctx, 2048) * 1e3
-        lr = bench_rpa(ctx, 2048)
-        lr_ms = lr * 1e3 if lr else None
-        fs = f"{lf:6.3f} {gbs(lf):5.0f} {mbu(lf):3.0f}%"
-        spf = f"{lr_ms / lf:.2f}x" if lr_ms else "-"
-        print(f"{'FUSED':>6} | {rs if False else (f'{lr_ms:6.3f}' if lr_ms else 'ERR'):>21} | "
-              f"{fs:>25} | {spf:>7}  (in-place update + attn, page=2048)")
+            fmt = lambda ms: f"{ms:6.3f} {gbs(ms):5.0f} {mbu(ms):3.0f}%"  # noqa: E731
+            rs = fmt(lr_ms) if lr_ms else "ERR"
+            sc = f"{lr_ms / lc:.2f}x" if lr_ms else "-"
+            sf = f"{lr_ms / lf:.2f}x" if lr_ms else "-"
+            print(f"{page:>6} | {rs:>16} | {fmt(lc):>16} | {fmt(lf):>19} | "
+                  f"{sc:>7} {sf:>7}")
         print()
 
 
